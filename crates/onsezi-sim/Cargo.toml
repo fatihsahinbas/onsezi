@@ -1,0 +1,13 @@
+[package]
+name = "onsezi-sim"
+description = "ÖNSEZİ: sentetik senaryo üreteci ve kesikli olay simülasyonu (doğrulama)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+onsezi-core = { path = "../onsezi-core" }
+serde.workspace = true
+rand.workspace = true
+rand_distr.workspace = true

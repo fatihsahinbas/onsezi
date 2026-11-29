@@ -1,0 +1,18 @@
+[package]
+name = "onsezi-cli"
+description = "ÖNSEZİ komut satırı aracı ve HTML rapor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "onsezi"
+path = "src/main.rs"
+
+[dependencies]
+onsezi-core = { path = "../onsezi-core" }
+onsezi-darbogaz = { path = "../onsezi-darbogaz" }
+onsezi-sim = { path = "../onsezi-sim" }
+serde.workspace = true
+serde_json.workspace = true

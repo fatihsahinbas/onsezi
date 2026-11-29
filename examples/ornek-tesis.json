@@ -1,0 +1,22 @@
+{
+  "work_centers": [
+    { "id": "WC-10", "name": "Kesim",  "machines": 1, "calendar": { "shift_hours": 8, "pattern": [true, true, false] } },
+    { "id": "WC-20", "name": "Kaynak", "machines": 2, "calendar": { "shift_hours": 8, "pattern": [true] } }
+  ],
+  "orders": [
+    { "id": "SO-1001", "release": 0,  "due": 30, "operations": [
+        { "work_center": "WC-10", "planned_hours": 2.0 },
+        { "work_center": "WC-20", "planned_hours": 3.5 } ] },
+    { "id": "SO-1002", "release": 1,  "due": 32, "operations": [
+        { "work_center": "WC-10", "planned_hours": 1.5 },
+        { "work_center": "WC-20", "planned_hours": 4.0 } ] },
+    { "id": "SO-1003", "release": 2,  "due": 40, "operations": [
+        { "work_center": "WC-10", "planned_hours": 2.5 },
+        { "work_center": "WC-20", "planned_hours": 2.0 } ] }
+  ],
+  "history": [
+    { "work_center": "WC-20", "planned_hours": 3.0, "actual_hours": 3.6 },
+    { "work_center": "WC-20", "planned_hours": 2.0, "actual_hours": 2.3 },
+    { "work_center": "WC-10", "planned_hours": 2.0, "actual_hours": 2.1 }
+  ]
+}

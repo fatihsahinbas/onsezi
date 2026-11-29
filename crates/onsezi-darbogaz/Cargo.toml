@@ -1,0 +1,11 @@
+[package]
+name = "onsezi-darbogaz"
+description = "ÖNSEZİ: ERP sipariş defterinden ileriye dönük darboğaz tahmini"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+onsezi-core = { path = "../onsezi-core" }
+serde.workspace = true

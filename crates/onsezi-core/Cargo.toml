@@ -1,0 +1,10 @@
+[package]
+name = "onsezi-core"
+description = "ÖNSEZİ: sektörden bağımsız ERP domain modeli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde.workspace = true
