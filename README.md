@@ -23,7 +23,7 @@ Bütün modüller aynı, sektörden bağımsız domain modelini (`onsezi-core`) 
 
 **ÖNSEZİ:** Makine sensör geçmişine değil, ERP'nin elindeki **gelecek** veriye bakar: serbest bırakılmış ve planlanmış iş emirleri, rotalar, vardiya takvimi ve gerçekleşen süre geçmişi.
 
-1. Geçmişten her iş merkezi için süre çarpanı (gerçekleşen / planlanan) ve değişkenlik (SCV) öğrenilir. Az veri olan yerde değerler öncüle doğru çekilir.
+1. Geçmişten her iş merkezi için süre çarpanı (gerçekleşen / planlanan) ve değişkenlik (SCV) öğrenilir. Önce geçmiş ayıklanır: planın birebir kopyası olan kayıtlar (otomatik raporlama) ve log ölçekte medyandan `6·σ̂` (MAD ile) uzak kayıtlar (birim hatası, kısmi raporlama) atılır. Az veri olan yerde değerler öncüle doğru çekilir.
 2. Siparişler rotaları boyunca ilerletilir. Bir operasyonun bir iş merkezine geliş anı, bir önceki operasyonun tahmini bitişidir (bekleme + işlem, vardiya takvimine göre).
 3. Her (iş merkezi, vardiya) hücresi için λ, ca² ve cs² hesaplanır. Kuyruk **PSFFA** ile zaman içinde ilerletilir: durağan Sakasegawa G/G/c formülünün tersi bir akışkan diferansiyel denklemine gömülür. Böylece kısa süreli yük kuyruğu hemen patlatmaz, süren yük patlatır. ρ ≥ 1 olduğunda birikim lineer büyür.
 4. Çıkış değişkenliği Whitt QNA ile bir sonraki istasyona aktarılır.
@@ -38,7 +38,7 @@ Yer gerçeği için aynı sipariş defteri, algoritmanın bilmediği gerçek sü
 
 | Yöntem | Kesinlik | Duyarlılık | F1 |
 |---|---|---|---|
-| **ÖNSEZİ** | 0,71 | 0,95 | **0,81** |
+| **ÖNSEZİ** | 0,71 | 0,94 | **0,80** |
 | Klasik CRP (%100 kuralı) | 0,35 | 0,31 | 0,32 |
 
 Gerçek darboğaz hücrelerinin 421/656'sını CRP kaçırdı, ÖNSEZİ yakaladı. Tahmin yaklaşık 20 ms sürüyor.
@@ -75,6 +75,8 @@ Windows: `target\release\onsezi.exe demo`
 
 Zaman `0` = şu an. Bütün süreler saat cinsinden. Örnek dosya: `examples/ornek-tesis.json`.
 
+`release: 0` olan sipariş şu an atölyededir: ilk operasyonu iş merkezinde kuyrukta ya da işlemdedir ve kuyruğun başlangıç durumuna girer. Başlamış siparişte yalnız kalan operasyonları ver; işlemdeki operasyonun `planned_hours`'u kalan süresidir.
+
 ```json
 {
   "work_centers": [{ "id": "WC-10", "name": "Kesim", "machines": 2,
@@ -84,6 +86,15 @@ Zaman `0` = şu an. Bütün süreler saat cinsinden. Örnek dosya: `examples/orn
   "history": [{ "work_center": "WC-10", "planned_hours": 2.0, "actual_hours": 2.3 }]
 }
 ```
+
+**Gerçek takvim (isteğe bağlı):** `calendar.intervals` ERP'deki açık aralıkları `[başlangıç, bitiş)` olarak taşır (saat, 0 = şu an; sıralı, çakışmasız; şu an süren vardiya için başlangıç eksi olabilir). Son aralığın bitişine kadar yalnız bu aralıklar açıktır, sonrasında `pattern` geçerlidir.
+
+```json
+"calendar": { "shift_hours": 8, "pattern": [true, true, false],
+              "intervals": [[-2, 6], [8, 16], [56, 64]] }
+```
+
+**Fason / sonsuz kapasite (isteğe bağlı):** iş merkezinde `"infinite": true` kuyruğu kapatır. Operasyon takvime göre `planned_hours` (teslim süresi) kadar sürer, ızgaraya girmez ve uyarı üretmez.
 
 ### Kütüphane olarak
 

@@ -32,17 +32,31 @@ impl fmt::Display for OrderId {
     }
 }
 
-/// Tekrarlayan vardiya deseni. `pattern = [true, true, false]` → günde 2 vardiya çalışır.
+/// Çalışma takvimi.
+///
+/// İki biçim birlikte kullanılabilir:
+/// * `pattern`: tekrarlayan vardiya deseni. `[true, true, false]` → günde 2 vardiya çalışır.
+/// * `intervals`: ERP'den gelen gerçek açık aralıklar `[başlangıç, bitiş)` (saat, 0 = şu an),
+///   sıralı ve çakışmasız. Tatil, hafta sonu ve değişen vardiya böyle taşınır. Verilirse son
+///   aralığın bitişine kadar yalnız bu aralıklar açıktır; sonrasında `pattern` geçerli olur
+///   (ufkun dışına taşan iş sonsuz döngüye girmesin diye).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShiftCalendar {
     pub shift_hours: Hours,
     pub pattern: Vec<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intervals: Vec<[Hours; 2]>,
 }
 
 impl ShiftCalendar {
     /// 7/24 çalışan takvim.
     pub fn always(shift_hours: Hours) -> Self {
-        Self { shift_hours, pattern: vec![true] }
+        Self { shift_hours, pattern: vec![true], intervals: Vec::new() }
+    }
+
+    /// Gerçek aralıkların bittiği an; aralık yoksa −∞ (her yerde desen geçerli).
+    fn intervals_end(&self) -> Hours {
+        self.intervals.last().map_or(f64::NEG_INFINITY, |iv| iv[1])
     }
 
     pub fn shift_index(&self, t: Hours) -> usize {
@@ -55,6 +69,30 @@ impl ShiftCalendar {
 
     /// `[from, to)` aralığındaki açık (çalışılabilir) saat.
     pub fn open_hours(&self, from: Hours, to: Hours) -> Hours {
+        let from = from.max(0.0);
+        if to <= from {
+            return 0.0;
+        }
+        // gerçek aralıkların kapsadığı kısım: [from, split)
+        let split = self.intervals_end().max(from).min(to);
+        let mut total = 0.0;
+        if split > from {
+            let first = self.intervals.partition_point(|iv| iv[1] <= from);
+            for iv in &self.intervals[first..] {
+                if iv[0] >= split {
+                    break;
+                }
+                let s = iv[0].max(from);
+                let e = iv[1].min(split);
+                if e > s {
+                    total += e - s;
+                }
+            }
+        }
+        total + self.pattern_open_hours(split, to)
+    }
+
+    fn pattern_open_hours(&self, from: Hours, to: Hours) -> Hours {
         if to <= from {
             return 0.0;
         }
@@ -77,6 +115,32 @@ impl ShiftCalendar {
     /// `start` anından itibaren yalnızca açık saatlerde `work` saat iş tüketir;
     /// bitiş duvar saatini döndürür (vardiya dışı zaman atlanır).
     pub fn advance(&self, start: Hours, work: Hours) -> Hours {
+        let mut t = start.max(0.0);
+        let mut left = work.max(0.0);
+        if left == 0.0 {
+            return t;
+        }
+        let end = self.intervals_end();
+        if t < end {
+            // bitişi t'den sonra olan ilk aralıktan başla
+            let mut i = self.intervals.partition_point(|iv| iv[1] <= t);
+            while i < self.intervals.len() {
+                let [s, e] = self.intervals[i];
+                let from = t.max(s);
+                let avail = e - from;
+                if left <= avail {
+                    return from + left;
+                }
+                left -= avail;
+                t = e;
+                i += 1;
+            }
+            t = t.max(end);
+        }
+        self.pattern_advance(t, left)
+    }
+
+    fn pattern_advance(&self, start: Hours, work: Hours) -> Hours {
         let mut t = start.max(0.0);
         let mut left = work.max(0.0);
         if left == 0.0 {
@@ -105,6 +169,11 @@ pub struct WorkCenter {
     pub name: String,
     pub machines: u32,
     pub calendar: ShiftCalendar,
+    /// Sonsuz kapasite: fason / dış operasyon ya da ERP'de kapasitesi sınırsız tanımlı iş merkezi.
+    /// Kuyruk oluşmaz; operasyon takvime göre planlı süresi (teslim süresi) kadar sürer ve
+    /// bu iş merkezi için uyarı üretilmez.
+    #[serde(default)]
+    pub infinite: bool,
 }
 
 /// Rotadaki tek operasyon. `planned_hours` = ERP'deki planlı süre (hazırlık + işleme), tek makinede.
@@ -147,6 +216,7 @@ pub const MAX_WORK_CENTERS: usize = 10_000;
 pub const MAX_ORDERS: usize = 2_000_000;
 pub const MAX_OPS_PER_ORDER: usize = 1_000;
 pub const MAX_HISTORY: usize = 5_000_000;
+pub const MAX_CALENDAR_INTERVALS: usize = 100_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValidationError {
@@ -210,6 +280,20 @@ impl PlantSnapshot {
             if !wc.calendar.pattern.iter().any(|&b| b) {
                 return Err(BadWorkCenter(wc.id.0.clone(), "takvimde hiç açık vardiya yok"));
             }
+            let ivs = &wc.calendar.intervals;
+            if ivs.len() > MAX_CALENDAR_INTERVALS {
+                return Err(TooMany("calendar.intervals", MAX_CALENDAR_INTERVALS));
+            }
+            let mut prev_end = f64::NEG_INFINITY;
+            for iv in ivs {
+                if !(iv[0].is_finite() && iv[1].is_finite() && iv[0] < iv[1] && iv[0] >= prev_end) {
+                    return Err(BadWorkCenter(
+                        wc.id.0.clone(),
+                        "takvim aralıkları sıralı, çakışmasız ve başlangıç < bitiş olmalı",
+                    ));
+                }
+                prev_end = iv[1];
+            }
         }
         for o in &self.orders {
             if o.operations.is_empty() {
@@ -251,13 +335,57 @@ mod tests {
 
     #[test]
     fn calendar_two_shifts() {
-        let c = ShiftCalendar { shift_hours: 8.0, pattern: vec![true, true, false] };
+        let c = ShiftCalendar { shift_hours: 8.0, pattern: vec![true, true, false], intervals: vec![] };
         assert_eq!(c.open_hours(0.0, 24.0), 16.0);
         assert_eq!(c.open_hours(10.0, 30.0), 6.0 + 6.0);
         // 15. saatte başlayan 4 saatlik iş: 1 saat bugün, gece kapalı, ertesi gün 3 saat
         assert!((c.advance(15.0, 4.0) - 27.0).abs() < 1e-9);
         // kapalı vardiyada başlayan iş açılışı bekler
         assert!((c.advance(20.0, 1.0) - 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn calendar_intervals_with_holiday() {
+        // 0-8 açık, 8-32 kapalı (tatil), 32-40 açık; 40'tan sonra 7/24 desen
+        let c = ShiftCalendar { shift_hours: 8.0, pattern: vec![true], intervals: vec![[0.0, 8.0], [32.0, 40.0]] };
+        assert_eq!(c.open_hours(0.0, 40.0), 16.0);
+        assert_eq!(c.open_hours(4.0, 36.0), 8.0);
+        assert_eq!(c.open_hours(10.0, 30.0), 0.0);
+        assert_eq!(c.open_hours(40.0, 50.0), 10.0); // desen
+        assert_eq!(c.open_hours(36.0, 44.0), 8.0); // aralıktan desene geçiş
+        // 6'da başlayan 4 saatlik iş: 2 saat bugün, tatil atlanır, 2 saat
+        assert!((c.advance(6.0, 4.0) - 34.0).abs() < 1e-9);
+        // tatilde başlayan iş açılışı bekler
+        assert!((c.advance(10.0, 1.0) - 33.0).abs() < 1e-9);
+        // aralıklar bitince desen devam eder
+        assert!((c.advance(38.0, 5.0) - 43.0).abs() < 1e-9);
+        assert!((c.advance(60.0, 1.0) - 61.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn calendar_intervals_may_start_before_now() {
+        // şu an süren vardiya: -2..6 açık; geçmiş kısım sayılmaz
+        let c = ShiftCalendar { shift_hours: 8.0, pattern: vec![true], intervals: vec![[-2.0, 6.0], [10.0, 12.0]] };
+        assert_eq!(c.open_hours(0.0, 12.0), 8.0);
+        assert!((c.advance(0.0, 7.0) - 11.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn validation_rejects_overlapping_intervals() {
+        let mut cal = ShiftCalendar::always(8.0);
+        cal.intervals = vec![[0.0, 8.0], [6.0, 10.0]];
+        let p = PlantSnapshot {
+            work_centers: vec![WorkCenter {
+                id: WorkCenterId("A".into()),
+                name: "A".into(),
+                machines: 1,
+                calendar: cal,
+                infinite: false,
+            }],
+            orders: vec![],
+            history: vec![],
+        };
+        assert!(matches!(p.validate(), Err(ValidationError::BadWorkCenter(..))));
     }
 
     #[test]
@@ -268,6 +396,7 @@ mod tests {
                 name: "A".into(),
                 machines: 1,
                 calendar: ShiftCalendar::always(8.0),
+                infinite: false,
             }],
             orders: vec![Order {
                 id: OrderId("O1".into()),

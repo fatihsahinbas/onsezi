@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     /// Zaman kovası (saat). Varsayılan: 8 (vardiya).
     pub bucket_hours: Hours,
@@ -41,6 +42,17 @@ pub struct Config {
     pub prior_scv: f64,
     /// Öncülün ağırlığı (sahte gözlem sayısı).
     pub prior_strength: f64,
+    /// Geçmiş ayıklama eşiği: log(gerçekleşen / planlanan), medyandan `trim_k · 1.4826 · MAD`
+    /// uzaksa kayıt atılır. ERP'de birim hatası, kısmi raporlama veya unutulmuş kapanış
+    /// oranı 0.02 ya da 100 yapabilir; aritmetik ortalama ve SCV bunlarla patlar. `0` = kapalı.
+    /// Varsayılan 6: lognormal sürede varyansı kuyruktaki birkaç kayıt taşır; 3σ temiz veride
+    /// bu gerçek kayıtları atıp SCV'yi düşürüyordu (demo F1 0,805 → 0,797). 6σ'da temiz
+    /// kaydın atılma olasılığı ~2e-9, birim hatası ve ×100 yazım hatası yine atılır.
+    pub trim_k: f64,
+    /// Gerçekleşeni planın birebir kopyası olan kayıtları at (oran = 1). Otomatik raporlama
+    /// (geri bildirim / backflush) bu kayıtları üretir; bilgi taşımazlar ve değişkenliği
+    /// yapay olarak sıfıra çekerler.
+    pub drop_plan_copies: bool,
     pub max_iterations: usize,
     pub tolerance_hours: Hours,
     pub damping: f64,
@@ -55,6 +67,8 @@ impl Default for Config {
             release_scv: 1.0,
             prior_scv: 0.5,
             prior_strength: 10.0,
+            trim_k: 6.0,
+            drop_plan_copies: true,
             max_iterations: 40,
             tolerance_hours: 0.01,
             damping: 0.5,
@@ -69,7 +83,11 @@ pub struct ServiceProfile {
     pub multiplier: f64,
     /// işlem süresi oranının SCV'si
     pub scv: f64,
+    /// hesaba giren kayıt sayısı (ayıklamadan sonra)
     pub samples: usize,
+    /// ayıklanan kayıt sayısı (planın kopyası + aykırı)
+    #[serde(default)]
+    pub excluded: usize,
 }
 
 /// Tek (iş merkezi, kova) hücresi.
@@ -177,7 +195,61 @@ impl std::fmt::Display for ForecastError {
 }
 impl std::error::Error for ForecastError {}
 
-/// Geçmişten profil öğren (öncüle büzülmüş tahmin).
+/// Oranı 1'e bu kadar yakın kayıt "planın kopyası" sayılır.
+const PLAN_COPY_TOLERANCE: f64 = 1e-6;
+/// Bundan az kayıtla medyan / MAD güvenilmez; aykırı ayıklama yapılmaz.
+const MIN_SAMPLES_FOR_TRIM: usize = 5;
+/// Normal dağılımda MAD'i standart sapmaya çeviren katsayı.
+const MAD_TO_SIGMA: f64 = 1.4826;
+
+fn median(xs: &[f64]) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    let mut v = xs.to_vec();
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    if n % 2 == 1 { v[n / 2] } else { 0.5 * (v[n / 2 - 1] + v[n / 2]) }
+}
+
+/// Geçmiş oranlarını (gerçekleşen / planlanan) ayıkla.
+///
+/// 1. `drop_plan_copies` açıksa oranı 1 olan kayıtlar atılır.
+/// 2. Kalanlarda log ölçekte medyan ve MAD bulunur; medyandan `trim_k · σ̂` uzak kayıt atılır.
+///    Log ölçek, çünkü oran çarpımsal: 0.5 ile 2.0 medyandan eşit uzaktır.
+///
+/// Döndürür: (kalan oranlar, atılan kayıt sayısı).
+pub fn clean_ratios(ratios: &[f64], cfg: &Config) -> (Vec<f64>, usize) {
+    let informative: Vec<f64> = if cfg.drop_plan_copies {
+        ratios.iter().copied().filter(|r| (r - 1.0).abs() > PLAN_COPY_TOLERANCE).collect()
+    } else {
+        ratios.to_vec()
+    };
+    if informative.len() < MIN_SAMPLES_FOR_TRIM || !(cfg.trim_k > 0.0) {
+        let dropped = ratios.len() - informative.len();
+        return (informative, dropped);
+    }
+    let logs: Vec<f64> = informative.iter().map(|r| r.ln()).collect();
+    let m = median(&logs);
+    let deviations: Vec<f64> = logs.iter().map(|x| (x - m).abs()).collect();
+    let sigma = MAD_TO_SIGMA * median(&deviations);
+    let kept: Vec<f64> = if sigma > 0.0 {
+        let limit = cfg.trim_k * sigma;
+        informative
+            .iter()
+            .zip(&logs)
+            .filter(|(_, l)| (**l - m).abs() <= limit)
+            .map(|(r, _)| *r)
+            .collect()
+    } else {
+        // Kayıtların yarısından fazlası aynı oranda: ölçek yok, ayıklama yapılmaz.
+        informative
+    };
+    let dropped = ratios.len() - kept.len();
+    (kept, dropped)
+}
+
+/// Geçmişten profil öğren: önce ayıkla ([`clean_ratios`]), sonra öncüle büzülmüş tahmin.
 pub fn estimate_profiles(snapshot: &PlantSnapshot, cfg: &Config) -> Vec<ServiceProfile> {
     let index: HashMap<&str, usize> =
         snapshot.work_centers.iter().enumerate().map(|(i, w)| (w.id.0.as_str(), i)).collect();
@@ -190,10 +262,11 @@ pub fn estimate_profiles(snapshot: &PlantSnapshot, cfg: &Config) -> Vec<ServiceP
     let k = cfg.prior_strength.max(0.0);
     ratios
         .iter()
-        .map(|r| {
+        .map(|raw| {
+            let (r, excluded) = clean_ratios(raw, cfg);
             let n = r.len() as f64;
             if r.is_empty() {
-                return ServiceProfile { multiplier: 1.0, scv: cfg.prior_scv, samples: 0 };
+                return ServiceProfile { multiplier: 1.0, scv: cfg.prior_scv, samples: 0, excluded };
             }
             let mean = r.iter().sum::<f64>() / n;
             let scv_raw = if r.len() >= 2 {
@@ -206,6 +279,7 @@ pub fn estimate_profiles(snapshot: &PlantSnapshot, cfg: &Config) -> Vec<ServiceP
                 multiplier: (n * mean + k) / (n + k),
                 scv: (n * scv_raw + k * cfg.prior_scv) / (n + k),
                 samples: r.len(),
+                excluded,
             }
         })
         .collect()
@@ -217,6 +291,9 @@ struct Arrival {
     service: f64,
     planned: f64,
     scv_in: f64,
+    /// İş şu an (t ≤ 0) zaten iş merkezinde: kuyrukta ya da işlemde. Kova boyunca gelen
+    /// akışa değil, başlangıç durumuna (sistemdeki iş sayısı) eklenir.
+    at_start: bool,
 }
 
 struct Pass {
@@ -248,14 +325,28 @@ fn route_pass(
         for op in &order.operations {
             let j = index[op.work_center.0.as_str()];
             let cal = &snap.work_centers[j].calendar;
-            let b = bucket_of(t, cfg.bucket_hours);
             let service = op.planned_hours * mult[j];
+            if snap.work_centers[j].infinite {
+                // Sonsuz kapasite (fason): kuyruk yok, yalnız teslim süresi. Izgaraya girmez.
+                // Sonraki istasyonun geliş SCV'si serbest bırakmanınki olur: sonsuz sunuculu
+                // istasyonun (M/G/∞) çıkışı Poisson'a yakındır.
+                t = cal.advance(t, service);
+                prev = None;
+                continue;
+            }
+            let b = bucket_of(t, cfg.bucket_hours);
             let scv_in = match prev {
                 Some((pj, pb)) if pb < nb => cd2[pj][pb],
                 _ => cfg.release_scv,
             };
             let wait = if b < nb {
-                arrivals[j][b].push(Arrival { order: oi, service, planned: op.planned_hours, scv_in });
+                arrivals[j][b].push(Arrival {
+                    order: oi,
+                    service,
+                    planned: op.planned_hours,
+                    scv_in,
+                    at_start: t <= 0.0,
+                });
                 wq[j][b]
             } else {
                 0.0
@@ -307,7 +398,11 @@ fn compute_grid(
                     let cs2 = if n > 0 { queue::mixture_scv(&jobs) } else { profiles[j].scv };
                     let tau = if n > 0 { work / n as f64 } else { tau_ref[j] };
                     let v = ((ca2 + cs2) / 2.0).max(1e-3);
-                    let x0 = x;
+                    // Şu an iş merkezinde olan işler kova boyunca gelmez, kova başında oradadır.
+                    // Onları akışa (λ) katmak, mevcut kuyruğu bütün kovaya yayıp yok sayardı.
+                    let n_start = arr.iter().filter(|a| a.at_start).count();
+                    let n_flow = n - n_start;
+                    let x0 = x + n_start as f64;
                     let lq_start = (x0 - cf * queue::rho_from_l(x0, c, v)).max(0.0);
                     let mut cell = Cell {
                         open_hours: open,
@@ -322,11 +417,11 @@ fn compute_grid(
                     };
                     if cap <= 0.0 {
                         // kapalı vardiya: kimse işlenmez, gelen herkes sıraya girer
-                        x = x0 + n as f64;
-                        cell.wq_hours = (x0 + n as f64 / 2.0) * tau / cf;
+                        x = x0 + n_flow as f64;
+                        cell.wq_hours = (x0 + n_flow as f64 / 2.0) * tau / cf;
                         cell.cd2 = last_cd2;
                     } else {
-                        let lambda = n as f64 / open;
+                        let lambda = n_flow as f64 / open;
                         let (x1, lq_avg, rho_avg) = queue::psffa_bucket(x0, lambda, tau, c, v, open, STEPS);
                         x = x1;
                         cell.rho = work / cap;
@@ -585,6 +680,7 @@ mod tests {
             name: id.into(),
             machines,
             calendar: ShiftCalendar::always(8.0),
+            infinite: false,
         }
     }
 
@@ -623,5 +719,121 @@ mod tests {
         };
         let p = estimate_profiles(&snap, &Config::default());
         assert!((p[0].multiplier - 1.18).abs() < 0.01);
+    }
+
+    fn rec(planned: f64, actual: f64) -> HistoryRecord {
+        HistoryRecord { work_center: WorkCenterId("A".into()), planned_hours: planned, actual_hours: actual }
+    }
+
+    /// Birim hatası gibi aykırı kayıtlar ve planın kopyası olan kayıtlar profili bozmamalı.
+    #[test]
+    fn robust_profile_ignores_outliers_and_plan_copies() {
+        // 90 gerçek kayıt: oran 1.200, 1.205, 1.210, 1.215, 1.220 (her birinden 18)
+        let mut history: Vec<HistoryRecord> = (0..90).map(|i| rec(2.0, 2.4 + 0.01 * (i % 5) as f64)).collect();
+        // 5 aykırı kayıt: oran 60
+        history.extend((0..5).map(|_| rec(2.0, 120.0)));
+        // 50 otomatik raporlama: oran tam 1
+        history.extend((0..50).map(|_| rec(2.0, 2.0)));
+        let snap = PlantSnapshot { work_centers: vec![wc("A", 1)], orders: vec![], history };
+        let cfg = Config { prior_strength: 0.0, ..Default::default() };
+        let p = estimate_profiles(&snap, &cfg);
+        assert_eq!(p[0].samples, 90);
+        assert_eq!(p[0].excluded, 55);
+        assert!((p[0].multiplier - 1.21).abs() < 1e-9, "çarpan {}", p[0].multiplier);
+        assert!(p[0].scv < 0.001, "scv {}", p[0].scv);
+
+        // Ayıklama kapalıyken aynı veri çarpanı patlatır (eski davranış).
+        let off = Config { prior_strength: 0.0, trim_k: 0.0, drop_plan_copies: false, ..Default::default() };
+        let q = estimate_profiles(&snap, &off);
+        assert_eq!(q[0].samples, 145);
+        assert!(q[0].multiplier > 2.5, "çarpan {}", q[0].multiplier);
+    }
+
+    fn single_op_orders(n: usize, release: f64, hours: f64) -> Vec<Order> {
+        (0..n)
+            .map(|i| Order {
+                id: OrderId(format!("O{i}")),
+                release,
+                due: 100.0,
+                operations: vec![Operation { work_center: WorkCenterId("A".into()), planned_hours: hours }],
+            })
+            .collect()
+    }
+
+    /// Şu an (release = 0) bekleyen işler ilk kovanın başında kuyruktadır.
+    #[test]
+    fn jobs_present_now_start_as_queue() {
+        let cfg = Config { horizon_buckets: 6, ..Default::default() };
+        let now = PlantSnapshot { work_centers: vec![wc("A", 1)], orders: single_op_orders(6, 0.0, 1.0), history: vec![] };
+        let f = forecast(&now, &cfg).unwrap();
+        assert!(f.grid[0][0].backlog_in > 4.0, "backlog_in {}", f.grid[0][0].backlog_in);
+
+        // Aynı işler yarım saat sonra serbest bırakılırsa kova boş başlar.
+        let later = PlantSnapshot { work_centers: vec![wc("A", 1)], orders: single_op_orders(6, 0.5, 1.0), history: vec![] };
+        let g = forecast(&later, &cfg).unwrap();
+        assert!(g.grid[0][0].backlog_in.abs() < 1e-9, "backlog_in {}", g.grid[0][0].backlog_in);
+    }
+
+    /// Fason iş merkezinde 50 iş aynı anda bile beklemez; hepsi teslim süresi sonunda biter.
+    #[test]
+    fn infinite_work_center_has_no_queue() {
+        let mut ext = wc("EXT", 1);
+        ext.infinite = true;
+        let orders = (0..50)
+            .map(|i| Order {
+                id: OrderId(format!("O{i}")),
+                release: 0.0,
+                due: 100.0,
+                operations: vec![
+                    Operation { work_center: WorkCenterId("EXT".into()), planned_hours: 10.0 },
+                    Operation { work_center: WorkCenterId("A".into()), planned_hours: 0.1 },
+                ],
+            })
+            .collect();
+        let snap = PlantSnapshot { work_centers: vec![ext, wc("A", 1)], orders, history: vec![] };
+        let f = forecast(&snap, &Config { horizon_buckets: 6, ..Default::default() }).unwrap();
+        assert!(f.alerts.iter().all(|a| a.work_center.0 != "EXT"));
+        assert!(f.grid[0].iter().all(|c| c.arrivals == 0));
+        // 50 iş 10. saatte (2. kova) A'ya varır
+        assert_eq!(f.grid[1][1].arrivals, 50);
+        assert!(f.orders.iter().all(|o| o.predicted_finish >= 10.1 - 1e-9));
+    }
+
+    #[test]
+    fn few_samples_are_not_trimmed() {
+        let ratios = [1.0, 1.1, 50.0];
+        let cfg = Config { drop_plan_copies: false, ..Default::default() };
+        let (kept, dropped) = clean_ratios(&ratios, &cfg);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(dropped, 0);
+    }
+
+    /// Belirlenimci lognormal örnek: LCG + Box–Muller (crate'e rastgele sayı bağımlılığı eklememek için).
+    fn lognormal_samples(n: usize, sigma: f64) -> Vec<f64> {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut uniform = move || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        (0..n)
+            .map(|_| {
+                let z = (-2.0 * uniform().ln()).sqrt() * (2.0 * std::f64::consts::PI * uniform()).cos();
+                (sigma * z).exp()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clean_lognormal_history_is_not_trimmed() {
+        // SCV = 1 olan temiz lognormal (σ_log = √ln 2). Varyansı kuyruk taşır; kuyruk atılmamalı.
+        let ratios = lognormal_samples(2000, std::f64::consts::LN_2.sqrt());
+        let (kept, dropped) = clean_ratios(&ratios, &Config::default());
+        assert_eq!(dropped, 0);
+        assert_eq!(kept.len(), ratios.len());
+
+        // Eski eşik (3σ) aynı temiz veriden gerçek kayıt atıyordu: varsayılanın 6 olma nedeni.
+        let old = Config { trim_k: 3.0, ..Default::default() };
+        let (_, dropped_old) = clean_ratios(&ratios, &old);
+        assert!(dropped_old > 0, "3σ temiz veride kayıt atmadı");
     }
 }

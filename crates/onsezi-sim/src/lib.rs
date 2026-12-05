@@ -59,7 +59,8 @@ fn wc(id: &str, name: &str, machines: u32, pattern: Vec<bool>) -> WorkCenter {
         id: WorkCenterId(id.into()),
         name: name.into(),
         machines,
-        calendar: ShiftCalendar { shift_hours: 8.0, pattern },
+        calendar: ShiftCalendar { shift_hours: 8.0, pattern, intervals: Vec::new() },
+        infinite: false,
     }
 }
 
